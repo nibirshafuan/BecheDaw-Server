@@ -1,0 +1,422 @@
+﻿import { Router, Request, Response } from "express";
+import { ObjectId } from "mongodb";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { getDB } from "../config/db";
+import { COLLECTIONS } from "../config/collections";
+import { authenticate, AuthenticatedRequest } from "../middlewares/authMiddleware";
+
+const router = Router();
+
+const validId = (id: string) => ObjectId.isValid(id);
+
+const getStripeConfig = () => {
+  const secretKey = process.env.STRIPE_SECRET_KEY;
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+  if (!secretKey) throw new Error("STRIPE_SECRET_KEY is not configured");
+
+  return { secretKey, webhookSecret };
+};
+
+const verifyStripeSignature = (rawBody: Buffer, signature: string, secret: string) => {
+  const parts = signature.split(",");
+  const timestamp = parts.find(part => part.startsWith("t="))?.slice(2);
+  const signatures = parts
+    .filter(part => part.startsWith("v1="))
+    .map(part => part.slice(3));
+
+  if (!timestamp || signatures.length === 0) return false;
+
+  const timestampNumber = Number(timestamp);
+
+  if (!Number.isFinite(timestampNumber) || Math.abs(Date.now() / 1000 - timestampNumber) > 300) {
+    return false;
+  }
+
+  const signedPayload = `${timestamp}.${rawBody.toString("utf8")}`;
+  const expected = createHmac("sha256", secret).update(signedPayload).digest();
+
+  return signatures.some(value => {
+    try {
+      const received = Buffer.from(value, "hex");
+      return received.length === expected.length && timingSafeEqual(received, expected);
+    } catch {
+      return false;
+    }
+  });
+};
+
+router.post("/checkout", authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { orderId } = req.body;
+
+    if (!orderId || !validId(orderId)) {
+      res.status(400).json({ success: false, message: "Valid order ID is required" });
+      return;
+    }
+
+    const { secretKey } = getStripeConfig();
+    const db = getDB();
+    const orderObjectId = new ObjectId(orderId);
+    const buyerId = new ObjectId(req.user!.id);
+
+    const order = await db.collection(COLLECTIONS.ORDERS).findOne({
+      _id: orderObjectId,
+      buyerId
+    });
+
+    if (!order) {
+      res.status(404).json({ success: false, message: "Order not found" });
+      return;
+    }
+
+    if (["cancelled", "rejected"].includes(order.status)) {
+      res.status(400).json({ success: false, message: "This order cannot be paid" });
+      return;
+    }
+
+    if (order.paymentStatus === "paid") {
+      res.status(409).json({ success: false, message: "This order is already paid" });
+      return;
+    }
+
+    if (order.totalAmount <= 0 || !Number.isFinite(order.totalAmount)) {
+      res.status(400).json({ success: false, message: "Invalid order amount" });
+      return;
+    }
+
+    const existingPayment = await db.collection(COLLECTIONS.PAYMENTS).findOne({
+      orderId: orderObjectId,
+      status: { $in: ["initiated", "pending", "completed"] }
+    });
+
+    if (existingPayment?.status === "completed") {
+      res.status(409).json({ success: false, message: "This order is already paid" });
+      return;
+    }
+
+    if (existingPayment?.status === "pending" && existingPayment.providerSessionId) {
+      res.status(409).json({
+        success: false,
+        message: "A payment session is already pending. Complete or expire that session first."
+      });
+      return;
+    }
+
+    const lockTime = new Date();
+    const paymentLock = await db.collection(COLLECTIONS.ORDERS).updateOne(
+      {
+        _id: orderObjectId,
+        buyerId,
+        status: { $nin: ["cancelled", "rejected", "delivered"] },
+        paymentStatus: { $in: ["unpaid", "failed"] }
+      },
+      {
+        $set: { paymentStatus: "pending", updatedAt: lockTime }
+      }
+    );
+
+    if (!paymentLock.modifiedCount) {
+      res.status(409).json({
+        success: false,
+        message: "Payment is already being processed or this order cannot be paid."
+      });
+      return;
+    }
+
+    const transactionId = randomUUID();
+    const currency = (process.env.STRIPE_CURRENCY || "bdt").toLowerCase();
+    const amountInMinorUnits = Math.round(order.totalAmount * 100);
+    const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+
+    const form = new URLSearchParams();
+
+    form.append("mode", "payment");
+    form.append("success_url", `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`);
+    form.append("cancel_url", `${clientUrl}/payment/cancel?orderId=${orderId}`);
+    form.append("client_reference_id", transactionId);
+    form.append("metadata[orderId]", orderId);
+    form.append("metadata[buyerId]", buyerId.toString());
+    form.append("metadata[transactionId]", transactionId);
+    form.append("line_items[0][quantity]", "1");
+    form.append("line_items[0][price_data][currency]", currency);
+    form.append("line_items[0][price_data][unit_amount]", String(amountInMinorUnits));
+    form.append("line_items[0][price_data][product_data][name]", order.listingTitle);
+    form.append("line_items[0][price_data][product_data][description]", `Order ${order.orderNumber}`);
+
+    const stripeResponse = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Idempotency-Key": transactionId
+      },
+      body: form
+    });
+
+    const stripeData = await stripeResponse.json() as {
+      id?: string;
+      url?: string;
+      error?: { message?: string };
+    };
+
+    if (!stripeResponse.ok || !stripeData.id || !stripeData.url) {
+      await db.collection(COLLECTIONS.ORDERS).updateOne(
+        { _id: orderObjectId, buyerId, paymentStatus: "pending" },
+        { $set: { paymentStatus: "failed", updatedAt: new Date() } }
+      );
+
+      console.error("Stripe checkout error:", stripeData.error?.message);
+      res.status(502).json({
+        success: false,
+        message: stripeData.error?.message || "Unable to create Stripe checkout session"
+      });
+      return;
+    }
+
+    const now = new Date();
+
+    const paymentRecord = {
+      orderId: orderObjectId,
+      buyerId,
+      transactionId,
+      provider: "stripe",
+      amount: order.totalAmount,
+      currency,
+      status: "pending",
+      providerSessionId: stripeData.id,
+      createdAt: now,
+      updatedAt: now
+    };
+
+    await db.collection(COLLECTIONS.PAYMENTS).insertOne(paymentRecord);
+
+
+    res.status(200).json({
+      success: true,
+      message: "Stripe checkout session created",
+      data: {
+        transactionId,
+        checkoutUrl: stripeData.url,
+        sessionId: stripeData.id
+      }
+    });
+  } catch (error) {
+    console.error("Create checkout error:", error);
+    res.status(500).json({
+      success: false,
+      message: error instanceof Error ? error.message : "Failed to create checkout session"
+    });
+  }
+});
+
+router.post("/webhook", async (req: Request, res: Response) => {
+  try {
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!webhookSecret) {
+      res.status(503).json({ success: false, message: "Stripe webhook is not configured" });
+      return;
+    }
+    const signature = req.headers["stripe-signature"];
+
+    if (!webhookSecret || typeof signature !== "string") {
+      res.status(400).json({ success: false, message: "Webhook configuration or signature missing" });
+      return;
+    }
+
+    if (!Buffer.isBuffer(req.body)) {
+      res.status(400).json({ success: false, message: "Raw webhook body is required" });
+      return;
+    }
+
+    if (!verifyStripeSignature(req.body, signature, webhookSecret)) {
+      res.status(400).json({ success: false, message: "Invalid Stripe webhook signature" });
+      return;
+    }
+
+    const event = JSON.parse(req.body.toString("utf8")) as {
+      id: string;
+      type: string;
+      data: { object: Record<string, unknown> };
+    };
+
+    const session = event.data.object;
+    const sessionId = String(session.id || "");
+    const metadata = session.metadata as Record<string, string> | undefined;
+
+    if (event.type === "checkout.session.completed") {
+      if (session.payment_status !== "paid" || !metadata?.orderId || !metadata?.transactionId) {
+        res.status(400).json({ success: false, message: "Payment is not verified or metadata is missing" });
+        return;
+      }
+
+      if (!validId(metadata.orderId)) {
+        res.status(400).json({ success: false, message: "Invalid order metadata" });
+        return;
+      }
+
+      const db = getDB();
+      const orderId = new ObjectId(metadata.orderId);
+      const now = new Date();
+
+      const payment = await db.collection(COLLECTIONS.PAYMENTS).findOne({
+        transactionId: metadata.transactionId,
+        providerSessionId: sessionId,
+        orderId,
+        buyerId: metadata.buyerId && validId(metadata.buyerId)
+          ? new ObjectId(metadata.buyerId)
+          : null,
+        provider: "stripe"
+      });
+
+      if (!payment) {
+        res.status(404).json({ success: false, message: "Payment record not found" });
+        return;
+      }
+
+      const expectedAmount = Math.round(Number(payment.amount) * 100);
+      const receivedAmount = Number(session.amount_total);
+      const expectedCurrency = String(payment.currency || "").toLowerCase();
+      const receivedCurrency = String(session.currency || "").toLowerCase();
+
+      if (
+        !Number.isFinite(expectedAmount) ||
+        !Number.isFinite(receivedAmount) ||
+        receivedAmount !== expectedAmount ||
+        !expectedCurrency ||
+        receivedCurrency !== expectedCurrency
+      ) {
+        console.error("Stripe webhook amount/currency mismatch", {
+          orderId: metadata.orderId,
+          transactionId: metadata.transactionId
+        });
+        res.status(400).json({
+          success: false,
+          message: "Stripe payment amount or currency mismatch"
+        });
+        return;
+      }
+
+      const order = await db.collection(COLLECTIONS.ORDERS).findOne({
+        _id: orderId,
+        buyerId: payment.buyerId
+      });
+
+      if (!order || ["cancelled", "rejected"].includes(String(order.status))) {
+        res.status(409).json({
+          success: false,
+          message: "Payment cannot be applied to this order"
+        });
+        return;
+      }
+
+      if (payment.status !== "completed") {
+        const paymentUpdate = await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+          { _id: payment._id, status: { $in: ["pending", "initiated"] } },
+          {
+            $set: {
+              status: "completed",
+              providerTransactionId: String(session.payment_intent || sessionId),
+              paymentMethod: "stripe",
+              verifiedAt: now,
+              updatedAt: now
+            }
+          }
+        );
+
+        if (paymentUpdate.modifiedCount) {
+          await db.collection(COLLECTIONS.ORDERS).updateOne(
+            {
+              _id: orderId,
+              buyerId: payment.buyerId,
+              status: { $nin: ["cancelled", "rejected"] },
+              paymentStatus: "pending"
+            },
+            { $set: { paymentStatus: "paid", updatedAt: now } }
+          );
+        }
+      }
+
+      res.status(200).json({ received: true });
+      return;
+    }
+
+    if (event.type === "checkout.session.expired") {
+      const payment = await getDB().collection(COLLECTIONS.PAYMENTS).findOne({
+        providerSessionId: sessionId,
+        status: { $in: ["pending", "initiated"] }
+      });
+
+      if (payment) {
+        const now = new Date();
+
+        await getDB().collection(COLLECTIONS.PAYMENTS).updateOne(
+          { _id: payment._id, status: { $in: ["pending", "initiated"] } },
+          { $set: { status: "failed", updatedAt: now } }
+        );
+
+        await getDB().collection(COLLECTIONS.ORDERS).updateOne(
+          { _id: payment.orderId, paymentStatus: "pending" },
+          { $set: { paymentStatus: "failed", updatedAt: now } }
+        );
+      }
+    }
+
+    res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook error:", error);
+    res.status(500).json({ success: false, message: "Webhook processing failed" });
+  }
+});
+
+router.get("/my-payments", authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const payments = await getDB()
+      .collection(COLLECTIONS.PAYMENTS)
+      .find({ buyerId: new ObjectId(req.user!.id) })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      message: "Payment history retrieved successfully",
+      data: payments
+    });
+  } catch (error) {
+    console.error("Payment history error:", error);
+    res.status(500).json({ success: false, message: "Failed to retrieve payment history" });
+  }
+});
+
+router.get("/:orderId", authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orderId = String(req.params.orderId);
+
+    if (!validId(orderId)) {
+      res.status(400).json({ success: false, message: "Invalid order ID" });
+      return;
+    }
+
+    const payments = await getDB()
+      .collection(COLLECTIONS.PAYMENTS)
+      .find({
+        orderId: new ObjectId(orderId),
+        buyerId: new ObjectId(req.user!.id)
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      message: "Payment records retrieved successfully",
+      data: payments
+    });
+  } catch (error) {
+    console.error("Get payment details error:", error);
+    res.status(500).json({ success: false, message: "Failed to retrieve payment records" });
+  }
+});
+
+export default router;
+
+
