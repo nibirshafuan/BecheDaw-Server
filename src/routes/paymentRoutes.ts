@@ -127,6 +127,20 @@ router.post("/checkout", authenticate, async (req: AuthenticatedRequest, res: Re
     const transactionId = randomUUID();
     const currency = (process.env.STRIPE_CURRENCY || "bdt").toLowerCase();
     const amountInMinorUnits = Math.round(order.totalAmount * 100);
+
+    const paymentCreatedAt = new Date();
+
+    await db.collection(COLLECTIONS.PAYMENTS).insertOne({
+      orderId: orderObjectId,
+      buyerId,
+      transactionId,
+      provider: "stripe",
+      amount: order.totalAmount,
+      currency,
+      status: "initiated",
+      createdAt: paymentCreatedAt,
+      updatedAt: paymentCreatedAt
+    });
     const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
 
     const form = new URLSearchParams();
@@ -161,6 +175,13 @@ router.post("/checkout", authenticate, async (req: AuthenticatedRequest, res: Re
     };
 
     if (!stripeResponse.ok || !stripeData.id || !stripeData.url) {
+      const failureTime = new Date();
+
+      await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+        { transactionId, orderId: orderObjectId, status: "initiated" },
+        { $set: { status: "failed", updatedAt: failureTime } }
+      );
+
       await db.collection(COLLECTIONS.ORDERS).updateOne(
         { _id: orderObjectId, buyerId, paymentStatus: "pending" },
         { $set: { paymentStatus: "failed", updatedAt: new Date() } }
@@ -176,22 +197,33 @@ router.post("/checkout", authenticate, async (req: AuthenticatedRequest, res: Re
 
     const now = new Date();
 
-    const paymentRecord = {
-      orderId: orderObjectId,
-      buyerId,
-      transactionId,
-      provider: "stripe",
-      amount: order.totalAmount,
-      currency,
-      status: "pending",
-      providerSessionId: stripeData.id,
-      createdAt: now,
-      updatedAt: now
-    };
+    const paymentUpdate = await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+      {
+        transactionId,
+        orderId: orderObjectId,
+        status: "initiated"
+      },
+      {
+        $set: {
+          status: "pending",
+          providerSessionId: stripeData.id,
+          updatedAt: now
+        }
+      }
+    );
 
-    await db.collection(COLLECTIONS.PAYMENTS).insertOne(paymentRecord);
+    if (!paymentUpdate.modifiedCount) {
+      console.error("Payment record could not be linked to Stripe session", {
+        orderId,
+        transactionId
+      });
 
-
+      res.status(500).json({
+        success: false,
+        message: "Payment session was created but could not be saved. Contact support before retrying."
+      });
+      return;
+    }
     res.status(200).json({
       success: true,
       message: "Stripe checkout session created",
@@ -302,11 +334,36 @@ router.post("/webhook", async (req: Request, res: Response) => {
         buyerId: payment.buyerId
       });
 
-      if (!order || ["cancelled", "rejected"].includes(String(order.status))) {
-        res.status(409).json({
+      if (!order) {
+        res.status(404).json({
           success: false,
-          message: "Payment cannot be applied to this order"
+          message: "Order not found for this payment"
         });
+        return;
+      }
+
+      const orderIsClosed = ["cancelled", "rejected"].includes(String(order.status));
+
+      if (orderIsClosed) {
+        await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+          {
+            _id: payment._id,
+            status: { $in: ["initiated", "pending"] }
+          },
+          {
+            $set: {
+              status: "completed",
+              providerTransactionId: String(session.payment_intent || sessionId),
+              paymentMethod: "stripe",
+              verifiedAt: now,
+              updatedAt: now,
+              refundRequired: true,
+              refundReason: `Payment received after order was ${order.status}`
+            }
+          }
+        );
+
+        res.status(200).json({ received: true, refundRequired: true });
         return;
       }
 
@@ -418,5 +475,4 @@ router.get("/:orderId", authenticate, async (req: AuthenticatedRequest, res: Res
 });
 
 export default router;
-
 

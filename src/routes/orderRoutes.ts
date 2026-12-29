@@ -12,6 +12,85 @@ const validId = (id: string) => ObjectId.isValid(id);
 const orderNumber = () => {
   return `BC-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
 };
+const expirePendingStripeSessions = async (
+  db: ReturnType<typeof getDB>,
+  orderId: ObjectId,
+  buyerId: ObjectId
+) => {
+  const secretKey = process.env.STRIPE_SECRET_KEY;
+
+  if (!secretKey) {
+    console.error("Stripe secret key is missing. Checkout sessions were not expired.");
+    return;
+  }
+
+  const payments = await db.collection(COLLECTIONS.PAYMENTS)
+    .find({
+      orderId,
+      buyerId,
+      provider: "stripe",
+      status: { $in: ["initiated", "pending"] },
+      providerSessionId: { $exists: true, $ne: "" }
+    })
+    .toArray();
+
+  for (const payment of payments) {
+    try {
+      const response = await fetch(
+        `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(payment.providerSessionId)}/expire`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${secretKey}`
+          }
+        }
+      );
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        console.error("Stripe session expiration failed:", {
+          sessionId: payment.providerSessionId,
+          error: errorData
+        });
+        continue;
+      }
+
+      const now = new Date();
+
+      const update = await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+        {
+          _id: payment._id,
+          status: { $in: ["initiated", "pending"] }
+        },
+        {
+          $set: {
+            status: "failed",
+            updatedAt: now
+          }
+        }
+      );
+
+      if (update.modifiedCount) {
+        await db.collection(COLLECTIONS.ORDERS).updateOne(
+          {
+            _id: orderId,
+            buyerId,
+            status: { $in: ["cancelled", "rejected"] },
+            paymentStatus: "pending"
+          },
+          {
+            $set: {
+              paymentStatus: "failed",
+              updatedAt: now
+            }
+          }
+        );
+      }
+    } catch (error) {
+      console.error("Stripe session expiration error:", error);
+    }
+  }
+};
 
 router.post("/", authenticate, async (req: AuthenticatedRequest, res) => {
   try {
@@ -358,6 +437,8 @@ router.patch("/:id/status", authenticate, authorize("seller"), async (req: Authe
           $set: { updatedAt: now }
         }
       );
+
+      await expirePendingStripeSessions(db, orderId, order.buyerId);
     }
 
     res.status(200).json({
@@ -418,24 +499,7 @@ router.patch("/:id/cancel", authenticate, async (req: AuthenticatedRequest, res)
       );
     }
 
-    await db.collection(COLLECTIONS.PAYMENTS).updateMany(
-      {
-        orderId,
-        buyerId,
-        status: { $in: ["initiated", "pending"] }
-      },
-      {
-        $set: {
-          status: "failed",
-          updatedAt: now
-        }
-      }
-    );
-
-    await db.collection(COLLECTIONS.ORDERS).updateOne(
-      { _id: orderId, buyerId, status: "cancelled", paymentStatus: "pending" },
-      { $set: { paymentStatus: "failed", updatedAt: now } }
-    );
+    await expirePendingStripeSessions(db, orderId, buyerId);
 
     res.status(200).json({
       success: true,
@@ -448,7 +512,4 @@ router.patch("/:id/cancel", authenticate, async (req: AuthenticatedRequest, res)
 });
 
 export default router;
-
-
-
 

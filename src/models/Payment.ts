@@ -23,6 +23,8 @@ export interface Payment {
   providerTransactionId?: string;
   verifiedAt?: Date;
   refundedAt?: Date;
+  refundRequired?: boolean;
+  refundReason?: string;
   createdAt: Date;
   updatedAt: Date;
 }
