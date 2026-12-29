@@ -1,4 +1,4 @@
-﻿import { Router, Request, Response } from "express";
+import { Router, Request, Response } from "express";
 import { ObjectId } from "mongodb";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { getDB } from "../config/db";
@@ -291,18 +291,26 @@ router.post("/webhook", async (req: Request, res: Response) => {
       const orderId = new ObjectId(metadata.orderId);
       const now = new Date();
 
+      if (!sessionId || !metadata.buyerId || !validId(metadata.buyerId)) {
+        res.status(400).json({ success: false, message: "Stripe session identity is incomplete" });
+        return;
+      }
+
+      const buyerId = new ObjectId(metadata.buyerId);
       const payment = await db.collection(COLLECTIONS.PAYMENTS).findOne({
         transactionId: metadata.transactionId,
-        providerSessionId: sessionId,
         orderId,
-        buyerId: metadata.buyerId && validId(metadata.buyerId)
-          ? new ObjectId(metadata.buyerId)
-          : null,
+        buyerId,
         provider: "stripe"
       });
 
       if (!payment) {
         res.status(404).json({ success: false, message: "Payment record not found" });
+        return;
+      }
+
+      if (payment.providerSessionId && payment.providerSessionId !== sessionId) {
+        res.status(409).json({ success: false, message: "Stripe session does not match this payment" });
         return;
       }
 
@@ -342,23 +350,64 @@ router.post("/webhook", async (req: Request, res: Response) => {
         return;
       }
 
-      const orderIsClosed = ["cancelled", "rejected"].includes(String(order.status));
+      const paymentIntentId = typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : sessionId;
 
-      if (orderIsClosed) {
+      const paymentUpdate = await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+        {
+          _id: payment._id,
+          status: { $in: ["initiated", "pending", "completed", "failed"] },
+          $or: [
+            { providerSessionId: sessionId },
+            { providerSessionId: { $exists: false } },
+            { providerSessionId: null }
+          ]
+        },
+        {
+          $set: {
+            status: "completed",
+            providerSessionId: sessionId,
+            providerTransactionId: paymentIntentId,
+            paymentMethod: "stripe",
+            verifiedAt: payment.verifiedAt || now,
+            updatedAt: now
+          }
+        }
+      );
+
+      const confirmedPayment = await db.collection(COLLECTIONS.PAYMENTS).findOne({
+        _id: payment._id,
+        status: "completed",
+        providerSessionId: sessionId
+      });
+
+      if (!paymentUpdate.matchedCount || !confirmedPayment) {
+        res.status(409).json({ success: false, message: "Payment record could not be reconciled" });
+        return;
+      }
+
+      // Read the latest order state after payment verification.
+      const latestOrder = await db.collection(COLLECTIONS.ORDERS).findOne({
+        _id: orderId,
+        buyerId: payment.buyerId
+      });
+
+      if (!latestOrder) {
+        res.status(404).json({ success: false, message: "Order not found during payment reconciliation" });
+        return;
+      }
+
+      const latestOrderIsClosed = ["cancelled", "rejected"].includes(String(latestOrder.status));
+
+      if (latestOrderIsClosed) {
         await db.collection(COLLECTIONS.PAYMENTS).updateOne(
-          {
-            _id: payment._id,
-            status: { $in: ["initiated", "pending"] }
-          },
+          { _id: payment._id, status: "completed", providerSessionId: sessionId },
           {
             $set: {
-              status: "completed",
-              providerTransactionId: String(session.payment_intent || sessionId),
-              paymentMethod: "stripe",
-              verifiedAt: now,
-              updatedAt: now,
               refundRequired: true,
-              refundReason: `Payment received after order was ${order.status}`
+              refundReason: `Payment received after order was ${latestOrder.status}`,
+              updatedAt: now
             }
           }
         );
@@ -367,30 +416,36 @@ router.post("/webhook", async (req: Request, res: Response) => {
         return;
       }
 
-      if (payment.status !== "completed") {
-        const paymentUpdate = await db.collection(COLLECTIONS.PAYMENTS).updateOne(
-          { _id: payment._id, status: { $in: ["pending", "initiated"] } },
-          {
-            $set: {
-              status: "completed",
-              providerTransactionId: String(session.payment_intent || sessionId),
-              paymentMethod: "stripe",
-              verifiedAt: now,
-              updatedAt: now
-            }
-          }
-        );
+      const orderSync = await db.collection(COLLECTIONS.ORDERS).updateOne(
+        {
+          _id: orderId,
+          buyerId: payment.buyerId,
+          status: { $nin: ["cancelled", "rejected"] },
+          paymentStatus: { $in: ["pending", "unpaid", "failed"] }
+        },
+        { $set: { paymentStatus: "paid", updatedAt: now } }
+      );
 
-        if (paymentUpdate.modifiedCount) {
-          await db.collection(COLLECTIONS.ORDERS).updateOne(
+      if (!orderSync.matchedCount) {
+        const orderAfterSync = await db.collection(COLLECTIONS.ORDERS).findOne({
+          _id: orderId,
+          buyerId: payment.buyerId
+        });
+
+        if (orderAfterSync && ["cancelled", "rejected"].includes(String(orderAfterSync.status))) {
+          await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+            { _id: payment._id, status: "completed", providerSessionId: sessionId },
             {
-              _id: orderId,
-              buyerId: payment.buyerId,
-              status: { $nin: ["cancelled", "rejected"] },
-              paymentStatus: "pending"
-            },
-            { $set: { paymentStatus: "paid", updatedAt: now } }
+              $set: {
+                refundRequired: true,
+                refundReason: `Payment received after order was ${orderAfterSync.status}`,
+                updatedAt: now
+              }
+            }
           );
+
+          res.status(200).json({ received: true, refundRequired: true });
+          return;
         }
       }
 
@@ -423,6 +478,240 @@ router.post("/webhook", async (req: Request, res: Response) => {
   } catch (error) {
     console.error("Stripe webhook error:", error);
     res.status(500).json({ success: false, message: "Webhook processing failed" });
+  }
+});
+
+router.post("/reconcile/:orderId", authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orderIdValue = String(req.params.orderId);
+
+    if (!validId(orderIdValue)) {
+      res.status(400).json({ success: false, message: "Invalid order ID" });
+      return;
+    }
+
+    const { secretKey } = getStripeConfig();
+    const db = getDB();
+    const orderId = new ObjectId(orderIdValue);
+    const buyerId = new ObjectId(req.user!.id);
+
+    const order = await db.collection(COLLECTIONS.ORDERS).findOne({
+      _id: orderId,
+      buyerId
+    });
+
+    if (!order) {
+      res.status(404).json({ success: false, message: "Order not found" });
+      return;
+    }
+
+    const payment = await db.collection(COLLECTIONS.PAYMENTS).findOne(
+      {
+        orderId,
+        buyerId,
+        provider: "stripe",
+        status: { $in: ["initiated", "pending", "completed", "failed"] },
+        providerSessionId: { $exists: true, $ne: "" }
+      },
+      { sort: { createdAt: -1 } }
+    );
+
+    if (!payment?.providerSessionId) {
+      res.status(404).json({
+        success: false,
+        message: "No recoverable Stripe session was found for this order"
+      });
+      return;
+    }
+
+    const stripeResponse = await fetch(
+      `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(payment.providerSessionId)}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+
+    const stripeData = await stripeResponse.json() as {
+      id?: string;
+      status?: string;
+      payment_status?: string;
+      amount_total?: number;
+      currency?: string;
+      payment_intent?: string | null;
+      metadata?: Record<string, string>;
+      error?: { message?: string };
+    };
+
+    if (!stripeResponse.ok || stripeData.id !== payment.providerSessionId) {
+      console.error("Stripe reconciliation lookup failed:", stripeData.error?.message);
+      res.status(502).json({
+        success: false,
+        message: "Unable to verify the Stripe session. Please try again later."
+      });
+      return;
+    }
+
+    const metadata = stripeData.metadata || {};
+    const amountMatches = Number(stripeData.amount_total) === Math.round(Number(payment.amount) * 100);
+    const currencyMatches = String(stripeData.currency || "").toLowerCase() === String(payment.currency).toLowerCase();
+    const metadataMatches =
+      metadata.orderId === orderId.toString() &&
+      metadata.buyerId === buyerId.toString() &&
+      metadata.transactionId === payment.transactionId;
+
+    if (!amountMatches || !currencyMatches || !metadataMatches) {
+      console.error("Stripe reconciliation validation failed", { orderId: orderIdValue });
+      res.status(409).json({
+        success: false,
+        message: "Stripe session details do not match the stored payment"
+      });
+      return;
+    }
+
+    const now = new Date();
+
+    if (stripeData.payment_status === "paid") {
+      const paymentUpdate = await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+        {
+          _id: payment._id,
+          status: { $in: ["initiated", "pending", "completed", "failed"] },
+          providerSessionId: payment.providerSessionId
+        },
+        {
+          $set: {
+            status: "completed",
+            providerTransactionId: stripeData.payment_intent || payment.providerSessionId,
+            paymentMethod: "stripe",
+            verifiedAt: payment.verifiedAt || now,
+            updatedAt: now
+          }
+        }
+      );
+
+      const confirmedPayment = await db.collection(COLLECTIONS.PAYMENTS).findOne({
+        _id: payment._id,
+        status: "completed",
+        providerSessionId: payment.providerSessionId
+      });
+
+      if (!paymentUpdate.matchedCount || !confirmedPayment) {
+        res.status(409).json({
+          success: false,
+          message: "Payment record could not be reconciled. Please contact support."
+        });
+        return;
+      }
+
+      // Re-read order state after Stripe verification to avoid stale status decisions.
+      const latestOrder = await db.collection(COLLECTIONS.ORDERS).findOne({
+        _id: orderId,
+        buyerId
+      });
+
+      if (!latestOrder) {
+        res.status(404).json({ success: false, message: "Order not found during reconciliation" });
+        return;
+      }
+
+      const latestOrderIsClosed = ["cancelled", "rejected"].includes(String(latestOrder.status));
+
+      if (latestOrderIsClosed) {
+        await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+          { _id: payment._id, status: "completed", providerSessionId: payment.providerSessionId },
+          {
+            $set: {
+              refundRequired: true,
+              refundReason: `Payment received after order was ${latestOrder.status}`,
+              updatedAt: now
+            }
+          }
+        );
+      } else {
+        const orderSync = await db.collection(COLLECTIONS.ORDERS).updateOne(
+          {
+            _id: orderId,
+            buyerId,
+            status: { $nin: ["cancelled", "rejected"] },
+            paymentStatus: { $in: ["pending", "unpaid", "failed"] }
+          },
+          { $set: { paymentStatus: "paid", updatedAt: now } }
+        );
+
+        if (!orderSync.matchedCount) {
+          const orderAfterSync = await db.collection(COLLECTIONS.ORDERS).findOne({
+            _id: orderId,
+            buyerId
+          });
+
+          if (orderAfterSync && ["cancelled", "rejected"].includes(String(orderAfterSync.status))) {
+            await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+              { _id: payment._id, status: "completed", providerSessionId: payment.providerSessionId },
+              {
+                $set: {
+                  refundRequired: true,
+                  refundReason: `Payment received after order was ${orderAfterSync.status}`,
+                  updatedAt: now
+                }
+              }
+            );
+
+            res.status(200).json({
+              success: true,
+              status: "refund_required",
+              message: "Payment was received after the order closed. Contact support for a refund."
+            });
+            return;
+          }
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        status: latestOrderIsClosed ? "refund_required" : "paid",
+        message: latestOrderIsClosed
+          ? "Payment was received after the order closed. Contact support for a refund."
+          : "Payment verified and order status synchronized."
+      });
+      return;
+    }
+
+    if (stripeData.status === "expired") {
+      await db.collection(COLLECTIONS.PAYMENTS).updateOne(
+        { _id: payment._id, status: { $in: ["initiated", "pending"] } },
+        { $set: { status: "failed", updatedAt: now } }
+      );
+
+      await db.collection(COLLECTIONS.ORDERS).updateOne(
+        {
+          _id: orderId,
+          buyerId,
+          paymentStatus: "pending",
+          status: { $nin: ["cancelled", "rejected"] }
+        },
+        { $set: { paymentStatus: "failed", updatedAt: now } }
+      );
+
+      res.status(200).json({
+        success: true,
+        status: "expired",
+        message: "The Stripe checkout session has expired."
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      status: "pending",
+      message: "Stripe has not confirmed a completed payment yet."
+    });
+  } catch (error) {
+    console.error("Stripe payment reconciliation error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to reconcile payment status"
+    });
   }
 });
 
@@ -475,4 +764,3 @@ router.get("/:orderId", authenticate, async (req: AuthenticatedRequest, res: Res
 });
 
 export default router;
-
