@@ -1,4 +1,4 @@
-﻿import { Router } from "express";
+import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { authenticate, AuthenticatedRequest } from "../middlewares/authMiddleware";
 import { authorize } from "../middlewares/roleMiddleware";
@@ -12,14 +12,14 @@ router.get("/listings", authenticate, authorize("admin"), async (req, res) => {
     const db = getDB();
     const status = typeof req.query.status === "string" ? req.query.status : "pending";
 
-    const allowed = ["pending", "approved", "rejected", "removed", "sold"];
+    const allowed = ["all", "pending", "approved", "rejected", "removed", "sold"];
     if (!allowed.includes(status)) {
       res.status(400).json({ success: false, message: "Invalid listing status" });
       return;
     }
 
     const listings = await db.collection(COLLECTIONS.LISTINGS)
-      .find({ status })
+      .find(status === "all" ? {} : { status })
       .sort({ createdAt: -1 })
       .toArray();
 
