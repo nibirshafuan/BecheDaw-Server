@@ -1,7 +1,8 @@
-﻿import { Router } from "express";
+import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { authenticate, AuthenticatedRequest } from "../middlewares/authMiddleware";
 import { getDB } from "../config/db";
+import { authorize } from "../middlewares/roleMiddleware";
 import { COLLECTIONS } from "../config/collections";
 
 const router = Router();
@@ -220,7 +221,7 @@ router.get(
 router.patch(
   "/shop/me",
   authenticate,
-
+  authorize("seller"),
   async (req: AuthenticatedRequest, res) => {
     try {
       const { shopName, shopDescription, businessAddress, contactNumber } = req.body;

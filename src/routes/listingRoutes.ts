@@ -1,4 +1,4 @@
-﻿import { Router } from "express";
+import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { authenticate, AuthenticatedRequest } from "../middlewares/authMiddleware";
 import { authorize } from "../middlewares/roleMiddleware";
@@ -17,8 +17,15 @@ router.get("/", async (req, res) => {
       sort = "newest", page = "1", limit = "12"
     } = req.query;
 
-    const currentPage = Math.max(1, Number(page) || 1);
-    const pageSize = Math.min(50, Math.max(1, Number(limit) || 12));
+    const pageNumber = Number(page);
+    const limitNumber = Number(limit);
+    if (!Number.isInteger(pageNumber) || pageNumber < 1 ||
+        !Number.isInteger(limitNumber) || limitNumber < 1 || limitNumber > 50) {
+      res.status(400).json({ success: false, message: "Invalid pagination values" });
+      return;
+    }
+    const currentPage = pageNumber;
+    const pageSize = limitNumber;
 
     const filter: Record<string, any> = { status: "approved" };
 
@@ -40,13 +47,17 @@ router.get("/", async (req, res) => {
     }
 
     if (minPrice !== undefined || maxPrice !== undefined) {
+      const minimum = minPrice === undefined ? undefined : Number(minPrice);
+      const maximum = maxPrice === undefined ? undefined : Number(maxPrice);
+      if ((minimum !== undefined && (!Number.isFinite(minimum) || minimum < 0)) ||
+          (maximum !== undefined && (!Number.isFinite(maximum) || maximum < 0)) ||
+          (minimum !== undefined && maximum !== undefined && minimum > maximum)) {
+        res.status(400).json({ success: false, message: "Invalid price range" });
+        return;
+      }
       filter.price = {};
-      if (minPrice !== undefined && Number.isFinite(Number(minPrice))) {
-        filter.price.$gte = Number(minPrice);
-      }
-      if (maxPrice !== undefined && Number.isFinite(Number(maxPrice))) {
-        filter.price.$lte = Number(maxPrice);
-      }
+      if (minimum !== undefined) filter.price.$gte = minimum;
+      if (maximum !== undefined) filter.price.$lte = maximum;
     }
 
     const sortOptions: Record<string, any> = {

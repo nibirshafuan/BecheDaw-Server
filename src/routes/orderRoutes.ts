@@ -1,4 +1,4 @@
-﻿import { Router } from "express";
+import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db";
 import { COLLECTIONS } from "../config/collections";
@@ -202,9 +202,19 @@ router.post("/", authenticate, async (req: AuthenticatedRequest, res) => {
 router.get("/my-orders", authenticate, async (req: AuthenticatedRequest, res) => {
   try {
     const buyerId = new ObjectId(req.user!.id);
-    const status = req.query.status as string;
+    const status = typeof req.query.status === "string" ? req.query.status : "";
+    const validStatuses = ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "rejected"];
+    if (status && !validStatuses.includes(status)) {
+      res.status(400).json({ success: false, message: "Invalid order status" });
+      return;
+    }
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+      res.status(400).json({ success: false, message: "Invalid pagination values" });
+      return;
+    }
     const filter: Record<string, unknown> = { buyerId };
-
     if (status) filter.status = status;
 
     const orders = await getDB()
@@ -212,6 +222,8 @@ router.get("/my-orders", authenticate, async (req: AuthenticatedRequest, res) =>
       .aggregate([
         { $match: filter },
         { $sort: { createdAt: -1 } },
+        { $skip: (page - 1) * limit },
+        { $limit: limit },
         {
           $lookup: {
             from: COLLECTIONS.USERS,
@@ -245,9 +257,19 @@ router.get("/seller/orders", authenticate, authorize("seller"), async (req: Auth
   try {
 
     const sellerId = new ObjectId(req.user!.id);
-    const status = req.query.status as string;
+    const status = typeof req.query.status === "string" ? req.query.status : "";
+    const validStatuses = ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "rejected"];
+    if (status && !validStatuses.includes(status)) {
+      res.status(400).json({ success: false, message: "Invalid order status" });
+      return;
+    }
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+      res.status(400).json({ success: false, message: "Invalid pagination values" });
+      return;
+    }
     const filter: Record<string, unknown> = { sellerId };
-
     if (status) filter.status = status;
 
     const orders = await getDB()
@@ -255,6 +277,8 @@ router.get("/seller/orders", authenticate, authorize("seller"), async (req: Auth
       .aggregate([
         { $match: filter },
         { $sort: { createdAt: -1 } },
+        { $skip: (page - 1) * limit },
+        { $limit: limit },
         {
           $lookup: {
             from: COLLECTIONS.USERS,
