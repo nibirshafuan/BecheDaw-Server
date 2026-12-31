@@ -104,6 +104,10 @@ router.patch(
           $set: {
             role: "seller",
             sellerStatus: "approved",
+            shopName: application.shopName || "",
+            shopDescription: application.shopDescription || "",
+            businessAddress: application.businessAddress || "",
+            contactNumber: application.contactNumber || "",
             updatedAt: now
           }
         }
@@ -293,4 +297,5 @@ router.patch("/users/:id/unblock", authenticate, authorize("admin"), async (req,
   }
 });
 export default router;
+
 

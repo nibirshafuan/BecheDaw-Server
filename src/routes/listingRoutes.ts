@@ -1,4 +1,4 @@
-import { Router } from "express";
+﻿import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { authenticate, AuthenticatedRequest } from "../middlewares/authMiddleware";
 import { authorize } from "../middlewares/roleMiddleware";
@@ -140,6 +140,30 @@ router.get("/:id", async (req, res) => {
   }
 });
 
+
+const hasValidUniqueImageUrls = (images: unknown): images is string[] => {
+  if (!Array.isArray(images) || images.length === 0) return false;
+
+  const normalized: string[] = [];
+
+  for (const image of images) {
+    if (typeof image !== "string" || !image.trim()) return false;
+
+    try {
+      const parsed = new URL(image.trim());
+      if (
+        !["http:", "https:"].includes(parsed.protocol) ||
+        !parsed.hostname
+      ) return false;
+    } catch {
+      return false;
+    }
+
+    normalized.push(image.trim().toLowerCase());
+  }
+
+  return new Set(normalized).size === normalized.length;
+};
 router.post("/", authenticate, authorize("seller"), async (req: AuthenticatedRequest, res) => {
   try {
     const {
@@ -153,8 +177,7 @@ router.post("/", authenticate, authorize("seller"), async (req: AuthenticatedReq
       typeof description !== "string" || !description.trim() ||
       typeof price !== "number" || !Number.isFinite(price) || price <= 0 ||
       !validConditions.includes(condition) ||
-      !Array.isArray(images) || images.length === 0 ||
-      !images.every((image: unknown) => typeof image === "string" && image.trim()) ||
+      !hasValidUniqueImageUrls(images) ||
       typeof location !== "string" || !location.trim()
     ) {
       res.status(400).json({
@@ -164,8 +187,8 @@ router.post("/", authenticate, authorize("seller"), async (req: AuthenticatedReq
       return;
     }
 
-    if (originalPrice !== undefined &&
-      (typeof originalPrice !== "number" || !Number.isFinite(originalPrice) || originalPrice < price)) {
+    if (originalPrice !== undefined && originalPrice !== null &&
+      (typeof originalPrice !== "number" || !Number.isFinite(originalPrice) || originalPrice <= 0 || originalPrice < price)) {
       res.status(400).json({
         success: false,
         message: "Original price must be a valid number greater than or equal to price"
@@ -191,7 +214,7 @@ router.post("/", authenticate, authorize("seller"), async (req: AuthenticatedReq
       title: title.trim(),
       description: description.trim(),
       price,
-      ...(originalPrice !== undefined && { originalPrice }),
+      ...(typeof originalPrice === "number" && { originalPrice }),
       condition,
       images: images.map((image: string) => image.trim()),
       location: location.trim(),
@@ -229,8 +252,7 @@ router.patch("/:id", authenticate, authorize("seller"), async (req: Authenticate
       (description !== undefined && (typeof description !== "string" || !description.trim())) ||
       (price !== undefined && (typeof price !== "number" || !Number.isFinite(price) || price <= 0)) ||
       (condition !== undefined && !validConditions.includes(condition)) ||
-      (images !== undefined && (!Array.isArray(images) || images.length === 0 ||
-        !images.every((image: unknown) => typeof image === "string" && image.trim()))) ||
+      (images !== undefined && !hasValidUniqueImageUrls(images)) ||
       (location !== undefined && (typeof location !== "string" || !location.trim())) ||
       (categoryId !== undefined && (typeof categoryId !== "string" || !ObjectId.isValid(categoryId)))
     ) {
@@ -269,9 +291,9 @@ router.patch("/:id", authenticate, authorize("seller"), async (req: Authenticate
       }
     }
 
-    if (originalPrice !== undefined &&
+    if (originalPrice !== undefined && originalPrice !== null &&
       (typeof originalPrice !== "number" || !Number.isFinite(originalPrice) ||
-       originalPrice < (price ?? existing.price))) {
+       originalPrice <= 0 || originalPrice < (price ?? existing.price))) {
       res.status(400).json({ success: false, message: "Invalid original price" });
       return;
     }
@@ -339,3 +361,4 @@ router.delete("/:id", authenticate, authorize("seller"), async (req: Authenticat
 });
 
 export default router;
+

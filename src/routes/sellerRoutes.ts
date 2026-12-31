@@ -159,4 +159,111 @@ router.get(
   }
 );
 
+
+router.get(
+  "/shop/me",
+  authenticate,
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      if (req.user?.role !== "seller") {
+        res.status(403).json({ success: false, message: "Seller access required" });
+        return;
+      }
+
+      const db = getDB();
+      const userId = new ObjectId(req.user.id);
+
+      const user = await db.collection(COLLECTIONS.USERS).findOne({ _id: userId });
+
+      if (!user) {
+        res.status(404).json({ success: false, message: "Seller account not found" });
+        return;
+      }
+
+      let data = {
+        shopName: user.shopName || "",
+        shopDescription: user.shopDescription || "",
+        businessAddress: user.businessAddress || "",
+        contactNumber: user.contactNumber || ""
+      };
+
+      if (!data.shopName || !data.shopDescription || !data.businessAddress || !data.contactNumber) {
+        const application = await db.collection(COLLECTIONS.SELLER_APPLICATIONS).findOne(
+          { userId, status: "approved" },
+          { sort: { reviewedAt: -1, updatedAt: -1 } }
+        );
+
+        if (application) {
+          data = {
+            shopName: data.shopName || application.shopName || "",
+            shopDescription: data.shopDescription || application.shopDescription || "",
+            businessAddress: data.businessAddress || application.businessAddress || "",
+            contactNumber: data.contactNumber || application.contactNumber || ""
+          };
+
+          await db.collection(COLLECTIONS.USERS).updateOne(
+            { _id: userId },
+            { $set: { ...data, updatedAt: new Date() } }
+          );
+        }
+      }
+
+      res.status(200).json({ success: true, data });
+    } catch {
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve shop information"
+      });
+    }
+  }
+);
+router.patch(
+  "/shop/me",
+  authenticate,
+
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const { shopName, shopDescription, businessAddress, contactNumber } = req.body;
+
+      if (
+        typeof shopName !== "string" || !shopName.trim() ||
+        typeof shopDescription !== "string" || !shopDescription.trim() ||
+        typeof businessAddress !== "string" || !businessAddress.trim() ||
+        typeof contactNumber !== "string" || !contactNumber.trim()
+      ) {
+        res.status(400).json({ success: false, message: "All shop fields are required" });
+        return;
+      }
+
+      const data = {
+        shopName: shopName.trim(),
+        shopDescription: shopDescription.trim(),
+        businessAddress: businessAddress.trim(),
+        contactNumber: contactNumber.trim()
+      };
+
+      const result = await getDB().collection(COLLECTIONS.USERS).updateOne(
+        { _id: new ObjectId(req.user!.id), role: "seller" },
+        { $set: { ...data, updatedAt: new Date() } }
+      );
+
+      if (!result.matchedCount) {
+        res.status(404).json({ success: false, message: "Seller account not found" });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Shop information updated successfully",
+        data
+      });
+    } catch {
+      res.status(500).json({ success: false, message: "Failed to update shop information" });
+    }
+  }
+);
+
 export default router;
+
+
+

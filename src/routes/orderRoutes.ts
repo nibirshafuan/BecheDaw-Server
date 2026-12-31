@@ -209,8 +209,25 @@ router.get("/my-orders", authenticate, async (req: AuthenticatedRequest, res) =>
 
     const orders = await getDB()
       .collection(COLLECTIONS.ORDERS)
-      .find(filter)
-      .sort({ createdAt: -1 })
+      .aggregate([
+        { $match: filter },
+        { $sort: { createdAt: -1 } },
+        {
+          $lookup: {
+            from: COLLECTIONS.USERS,
+            localField: "buyerId",
+            foreignField: "_id",
+            as: "buyer"
+          }
+        },
+        {
+          $addFields: {
+            buyerName: { $ifNull: [{ $arrayElemAt: ["$buyer.name", 0] }, "Customer"] },
+            buyerEmail: { $ifNull: [{ $arrayElemAt: ["$buyer.email", 0] }, ""] }
+          }
+        },
+        { $project: { buyer: 0 } }
+      ])
       .toArray();
 
     res.status(200).json({
@@ -235,8 +252,25 @@ router.get("/seller/orders", authenticate, authorize("seller"), async (req: Auth
 
     const orders = await getDB()
       .collection(COLLECTIONS.ORDERS)
-      .find(filter)
-      .sort({ createdAt: -1 })
+      .aggregate([
+        { $match: filter },
+        { $sort: { createdAt: -1 } },
+        {
+          $lookup: {
+            from: COLLECTIONS.USERS,
+            localField: "buyerId",
+            foreignField: "_id",
+            as: "buyer"
+          }
+        },
+        {
+          $addFields: {
+            buyerName: { $ifNull: [{ $arrayElemAt: ["$buyer.name", 0] }, "Customer"] },
+            buyerEmail: { $ifNull: [{ $arrayElemAt: ["$buyer.email", 0] }, ""] }
+          }
+        },
+        { $project: { buyer: 0 } }
+      ])
       .toArray();
 
     res.status(200).json({
@@ -512,4 +546,5 @@ router.patch("/:id/cancel", authenticate, async (req: AuthenticatedRequest, res)
 });
 
 export default router;
+
 
